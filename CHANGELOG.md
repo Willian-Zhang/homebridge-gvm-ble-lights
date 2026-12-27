@@ -2,6 +2,21 @@
 
 All notable changes to this plugin are documented here.
 
+## 1.6.1
+
+### Fixed
+
+- A light could stay unreachable after macOS restarted its Bluetooth service,
+  with every connect timing out until Homebridge was restarted. The macOS
+  bindings of `@stoprocent/noble` keep their native handle of a light across
+  such a reset, although the reset invalidates it. macOS then did connect to
+  the light within a second, but the event was dropped inside the process
+  (`No peripheral found` in the system log), so the plugin gave up on a working
+  connection after 10s, over and over. The plugin now replaces the whole
+  Bluetooth session once the adapter is back. It also does so, at most every
+  5 minutes, when all connects to an advertising light time out while no other
+  light is connected or connecting, in case the reset itself went unnoticed.
+
 ## 1.6.0
 
 ### Changed

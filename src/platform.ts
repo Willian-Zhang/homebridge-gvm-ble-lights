@@ -1,5 +1,5 @@
 import { API, DynamicPlatformPlugin, Logging, PlatformAccessory, PlatformConfig, Service, Characteristic } from 'homebridge';
-import noble, { Peripheral } from '@stoprocent/noble';
+import { Noble, Peripheral, withBindings } from '@stoprocent/noble';
 
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js';
 import { GVMBleLightAccessory } from './platformAccessory.js';
@@ -16,6 +16,8 @@ const DEFAULT_POLL_INTERVAL = 15_000;
  * presumed dead and restarted, see `healthCheck()`
  */
 const STALE_SCAN_AFTER = 5 * 60_000;
+/** a light that is merely out of reach must not make us replace noble over and over */
+const RENEW_INTERVAL = 5 * 60_000;
 
 export type BleLightsConfig = PlatformConfig & {
   devices?: { name: string; id?: string }[];
@@ -40,6 +42,11 @@ export class BleLights implements DynamicPlatformPlugin {
    */
   private readonly handlers: Map<string, GVMBleLightAccessory> = new Map();
 
+  private noble!: Noble;
+  /** the adapter went away since `noble` was created, see `renewNoble()` */
+  private handlesStale = false;
+  /** when `noble` was last replaced because of connects timing out */
+  private lastRenewal = -Infinity;
   private adapterState: string = 'unknown';
   private scanning = false;
   private scanRequest?: Promise<void>;
@@ -86,12 +93,16 @@ export class BleLights implements DynamicPlatformPlugin {
     // `scanning` is only ever set from noble's own scanStart/scanStop events:
     // guessing it here is what used to leave the plugin in a state where it
     // believed it was scanning while it was not, so it never scanned again.
-    this.scanRequest = withTimeout(noble.startScanningAsync([SERVICE_UUID], false), this.timeout, 'startScanning')
+    const request = withTimeout(this.noble.startScanningAsync([SERVICE_UUID], false), this.timeout, 'startScanning')
       .catch((err) => this.log.error('Failed to start scanning:', errorMessage(err)))
       .finally(() => {
-        this.scanRequest = undefined;
+        // `renewNoble()` may have dropped this request in favour of a new one
+        if (this.scanRequest === request) {
+          this.scanRequest = undefined;
+        }
       });
-    return this.scanRequest;
+    this.scanRequest = request;
+    return request;
   }
 
   async stopScanning(): Promise<void> {
@@ -100,7 +111,7 @@ export class BleLights implements DynamicPlatformPlugin {
       return;
     }
     this.log.debug('Stopping scanning...');
-    await withTimeout(noble.stopScanningAsync(), this.timeout, 'stopScanning')
+    await withTimeout(this.noble.stopScanningAsync(), this.timeout, 'stopScanning')
       .catch((err) => this.log.debug('Failed to stop scanning:', errorMessage(err)));
   }
 
@@ -118,6 +129,33 @@ export class BleLights implements DynamicPlatformPlugin {
       log.success = log.info;
     }
 
+    this.setupNoble();
+
+    this.log.debug('Finished initializing platform.');
+
+    this.api.on('didFinishLaunching', () => {
+      this.log.info('finished launching');
+      this.ready = true;
+      void this.startScanning();
+      // watchdog: nothing else notices a connection that died silently
+      this.healthCheckTimer = setInterval(() => this.healthCheck(), this.pollInterval);
+      this.healthCheckTimer.unref();
+    });
+
+    this.api.on('shutdown', () => {
+      void this.shutdown();
+    });
+  }
+
+  /** overridden by the tests, which must not touch the real adapter */
+  protected createNoble(): Noble {
+    return withBindings();
+  }
+
+  private setupNoble() {
+    const noble = this.createNoble();
+    this.noble = noble;
+    this.handlesStale = false;
     noble.on('stateChange', (state: string) => {
       this.onAdapterStateChange(state).catch((err) => this.log.error('Failed to handle adapter state:', errorMessage(err)));
     });
@@ -141,27 +179,65 @@ export class BleLights implements DynamicPlatformPlugin {
     // outside of the Homebridge log - they only matter when debugging
     noble.removeAllListeners('warning');
     noble.on('warning', (message: string) => this.log.debug('BLE warning:', message));
+  }
 
-    this.log.debug('Finished initializing platform.');
+  /**
+   * Replaces noble together with its native CoreBluetooth manager. The macOS
+   * bindings cache a `CBPeripheral` per light and keep it across an adapter
+   * reset, which invalidates it: macOS then connects just fine, but the event
+   * is dropped ("No peripheral found") and every connect times out until the
+   * process is restarted. The cache can't be cleared from here, only replaced.
+   */
+  private renewNoble(reason: string) {
+    this.log.info(`Renewing the Bluetooth session: ${reason}`);
+    const old = this.noble;
+    for (const handler of this.handlers.values()) {
+      handler.invalidate(reason);
+    }
+    old.removeAllListeners();
+    try {
+      old.stop();
+    } catch (err) {
+      this.log.debug('Failed to stop the old Bluetooth session:', errorMessage(err));
+    }
+    this.scanning = false;
+    this.scanRequest = undefined;
+    // scanning starts once the new instance reports `poweredOn`
+    this.setupNoble();
+  }
 
-    this.api.on('didFinishLaunching', () => {
-      this.log.info('finished launching');
-      this.ready = true;
-      void this.startScanning();
-      // watchdog: nothing else notices a connection that died silently
-      this.healthCheckTimer = setInterval(() => this.healthCheck(), this.pollInterval);
-      this.healthCheckTimer.unref();
-    });
-
-    this.api.on('shutdown', () => {
-      void this.shutdown();
-    });
+  /**
+   * Every connect timed out although the light was advertising a moment ago.
+   * That is what stale native handles look like when the reset went unnoticed.
+   */
+  private onConnectTimedOut(noble: Noble) {
+    if (process.platform !== 'darwin' || this.shuttingDown || noble !== this.noble || this.adapterState !== 'poweredOn') {
+      return;
+    }
+    // a reset invalidates all handles at once, so another light that is
+    // connected proves this session works - and renewing would disconnect it
+    if (Array.from(this.handlers.values()).some((handler) => !handler.isIdle())) {
+      return;
+    }
+    if (Date.now() - this.lastRenewal < RENEW_INTERVAL) {
+      return;
+    }
+    this.lastRenewal = Date.now();
+    this.renewNoble('connecting timed out although the light is advertising');
   }
 
   private async onAdapterStateChange(state: string) {
+    const previous = this.adapterState;
     this.adapterState = state;
     this.log.debug('Noble state changed to:', state);
+    if (previous === 'poweredOn' && state !== 'poweredOn') {
+      this.handlesStale = true;
+    }
     if (state === 'poweredOn') {
+      if (this.handlesStale && process.platform === 'darwin' && !this.shuttingDown) {
+        this.renewNoble('the adapter was reset');
+        return;
+      }
       await this.startScanning();
     } else if (state === 'unauthorized') {
       this.logUnauthorized();
@@ -198,6 +274,7 @@ export class BleLights implements DynamicPlatformPlugin {
     if (!this.ready || this.shuttingDown) {
       return;
     }
+    const noble = this.noble;
     const { id } = peripheral;
     if (!this.hasConfiguredIds && peripheral.advertisement.localName !== 'BT_LED') {
       this.log.debug('Ignoring peripheral', id, peripheral.advertisement.localName);
@@ -243,7 +320,9 @@ export class BleLights implements DynamicPlatformPlugin {
       this.log.debug('Still waiting for devices, keep scanning');
     }
 
-    await handler.connect();
+    if (await handler.connect() === 'timedOut') {
+      this.onConnectTimedOut(noble);
+    }
   }
 
   private allDevicesClaimed(): boolean {

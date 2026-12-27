@@ -3,9 +3,11 @@ import { Service, PlatformAccessory, CharacteristicValue } from 'homebridge';
 import { BleLights } from './platform.js';
 import { Characteristic, DisconnectReason, Peripheral } from '@stoprocent/noble';
 import { CRCBuffer, onoff, start_with, brightness, temprature, infoAll, parseStatus, heartbeatReply, Register } from './bufferHelper.js';
-import { delay, errorMessage, seconds, withTimeout } from './util.js';
+import { delay, errorMessage, seconds, TimeoutError, withTimeout } from './util.js';
 
 export type ConnectionStatus = 'idle' | 'connecting' | 'connected';
+/** `timedOut`: not a single attempt got an answer, not even an error */
+export type ConnectResult = 'connected' | 'failed' | 'timedOut';
 
 /** every frame starts with "LT" */
 const FRAME_HEADER = Buffer.from([0x4C, 0x54]);
@@ -155,31 +157,34 @@ export class GVMBleLightAccessory {
   /**
    * Must be called for the device to work
    */
-  async connect(): Promise<void> {
+  async connect(): Promise<ConnectResult> {
     const peripheral = this.peripheral;
     if (!peripheral) {
       this.platform.log.debug('Nothing to connect to yet');
-      return;
+      return 'failed';
     }
     return this.enqueue(async () => {
       if (this.isConnected()) {
         this.platform.log.debug('Already connected to', this.deviceId);
-        return;
+        return 'connected';
       }
       this.setStatus('connecting');
+      let timedOut = true;
       for (let attempt = 1; attempt <= CONNECT_ATTEMPTS; attempt++) {
         try {
           await this.open(peripheral);
           this.setStatus('connected');
           this.platform.log.success(`Connected to ${this.deviceId}`);
-          return;
+          return 'connected';
         } catch (err) {
+          timedOut &&= err instanceof TimeoutError;
           this.platform.log.warn(`Connecting to ${this.deviceId} failed (${attempt}/${CONNECT_ATTEMPTS}): ${errorMessage(err)}`);
           await this.abort(peripheral);
         }
       }
       this.setStatus('idle');
       this.platform.log.error(`Could not connect to ${this.deviceId}, retrying once it advertises again`);
+      return timedOut ? 'timedOut' : 'failed';
     });
   }
 

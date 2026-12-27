@@ -42,6 +42,13 @@ from the code and has already cost debugging time.
   each of them, *before* `stateChange` - so the plugin's own adapter state is still
   `poweredOn` inside a `disconnect` handler. Anything that talks to the adapter from
   there has to be deferred (see `onDisconnected()`).
+- noble's macOS bindings (2.8.0) keep their own `CBPeripheral` cache (`self.peripherals` in
+  `ble_manager.mm`) across a reset, e.g. when `bluetoothd` restarts; rediscovery only renews
+  the JS objects. Connects on such a stale handle always time out although macOS connects:
+  `log show` has `BLE Connection Ready ... for node` from `bluetoothd` and, at the same
+  moment, `No peripheral found for args` from the node process. Only a new native manager
+  helps, hence `renewNoble()` in `src/platform.ts`. Never keep a reference to a noble
+  instance or peripheral across it. `test/session-renewal.mjs` covers it on fake bindings.
 - noble's constructor installs a `warning` listener that `console.warn`s everything
   outside of the Homebridge log; the platform replaces it with a debug log.
 - `scanning` is only set from noble's `scanStart`/`scanStop` events, never guessed.
